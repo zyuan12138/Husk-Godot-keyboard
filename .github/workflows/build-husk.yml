@@ -1,0 +1,238 @@
+name: Build Husk Keyboard
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Leviidev/Husk
+          ref: acfd7bcb6d1d2f6655a24e43d1d6f87cf142667a
+          persist-credentials: false
+      - name: Apply Godot keyboard fix
+        run: |
+          cat > "$RUNNER_TEMP/keyboard.patch" <<'PATCH'
+          diff --git a/src/app/Husk/HuskBridge.h b/src/app/Husk/HuskBridge.h
+          index a2aa8d3..50d67de 100644
+          --- a/src/app/Husk/HuskBridge.h
+          +++ b/src/app/Husk/HuskBridge.h
+          @@ -111,6 +111,7 @@ void husk_balloon_set_bytes(int64_t target_bytes);
+              docs/04-translation-layer.md for why the two are kept apart. */
+           #include "../../translation-layer/husk-tl.h"
+           #include "../../translation-layer-next/husk-tl-unity-app.h"
+          +#include "../../translation-layer-next/husk-tl-godot.h"
+           #include "../../translation-layer-next/husk-console-host.h"
+           
+           /* Husk 3.2's JIT-less mode (JITLess.swift, SigningCertificate.swift): libraries made into signed dylibs ahead of time. */
+          diff --git a/src/app/Husk/TLUnityView.swift b/src/app/Husk/TLUnityView.swift
+          index 355cee4..25fcd91 100644
+          --- a/src/app/Husk/TLUnityView.swift
+          +++ b/src/app/Husk/TLUnityView.swift
+          @@ -21,12 +21,36 @@ enum TLNativeEngine {
+               case flutter   // A Flutter app: the engine and the app's Dart run natively, Impeller draws through ANGLE; portrait unless the manifest says
+           }
+           
+          +// UIKit owns the marked text while an IME composes. Godot owns the game's
+          +// selection and receives only committed scalars and editing keys.
+          +private final class GodotKeyboardField: UITextField, UITextFieldDelegate {
+          +    @objc func commitText() {
+          +        guard markedTextRange == nil, let value = text, !value.isEmpty else { return }
+          +        for scalar in value.unicodeScalars { tl_godot_type_scalar(scalar.value) }
+          +        text = ""
+          +    }
+          +
+          +    override func deleteBackward() {
+          +        if hasText || markedTextRange != nil { super.deleteBackward(); return }
+          +        tl_godot_key(67, true)
+          +        tl_godot_key(67, false)
+          +    }
+          +
+          +    func textFieldShouldReturn(_ textField: UITextField) -> Bool {
+          +        if markedTextRange != nil { unmarkText(); commitText(); return false }
+          +        tl_godot_key(66, true)
+          +        tl_godot_key(66, false)
+          +        return false
+          +    }
+          +}
+          +
+           /// A Unity game's screen: one CAMetalLayer that the game's own GL (ANGLE over Metal) presents into.
+           ///
+           /// Nothing is copied or composed here. The runtime hands the layer to EGL as the game's window; the
+           /// game draws and presents on its own thread. This view's jobs are the layer's size, the pause that
+           /// goes with leaving the screen, and turning touches into the pixel coordinates Android reports.
+           final class TLUnityUIView: UIView, UIKeyInput {
+          +    private var godotField: GodotKeyboardField?
+               override class var layerClass: AnyClass { CAMetalLayer.self }
+           
+               /// A touch on a Java app's web page goes to the WKWebView under this view.
+          @@ -107,6 +131,22 @@ final class TLUnityUIView: UIView, UIKeyInput {
+                   } else if engine == .sdl {
+                       TLUnityUIView.cocosView = self
+                       TLUnityUIView.installSDLKeyboardHandler()
+          +        } else if engine == .godot {
+          +            let field = GodotKeyboardField(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
+          +            field.textColor = .clear
+          +            field.tintColor = .clear
+          +            field.autocorrectionType = .no
+          +            field.delegate = field
+          +            field.addTarget(field, action: #selector(GodotKeyboardField.commitText), for: .editingChanged)
+          +            addSubview(field)
+          +            godotField = field
+          +            TLUnityUIView.cocosView = self
+          +            tl_godot_set_keyboard_handler { show in
+          +                DispatchQueue.main.async {
+          +                    guard let field = TLUnityUIView.cocosView?.godotField, field.window != nil else { return }
+          +                    if show { field.becomeFirstResponder() } else { field.resignFirstResponder() }
+          +                }
+          +            }
+                   } else if engine == .minecraft {
+                       TLUnityUIView.cocosView = self
+                       TLUnityUIView.installGameActivityKeyboardHandler()
+          @@ -385,10 +425,14 @@ final class TLUnityUIView: UIView, UIKeyInput {
+               var openedByHand = false
+           
+               /// Whether the screen's keyboard button can do anything for this engine.
+          -    var offersKeyboardButton: Bool { canBecomeFirstResponder }
+          +    var offersKeyboardButton: Bool { godotField != nil || canBecomeFirstResponder }
+           
+               /// The keyboard button: opens the keyboard when it is away (for an app that never asks for it), puts it away when it is up.
+               func toggleKeyboardByHand() {
+          +        if let field = godotField {
+          +            if field.isFirstResponder { field.resignFirstResponder() } else { field.becomeFirstResponder() }
+          +            return
+          +        }
+                   if isFirstResponder { _ = resignFirstResponder(); return }
+                   openedByHand = true
+                   keyboardType = .default
+          diff --git a/src/translation-layer-next/husk-tl-godot.c b/src/translation-layer-next/husk-tl-godot.c
+          index 0c58a6d..f3c92b0 100644
+          --- a/src/translation-layer-next/husk-tl-godot.c
+          +++ b/src/translation-layer-next/husk-tl-godot.c
+          @@ -184,7 +184,7 @@ bool tl_godot_start(const tl_godot_config *cfg)
+           
+           /* ------------------------------------------------------------------ input */
+           
+          -typedef struct { int kind, phase, id, key; bool down; float x, y; } event;
+          +typedef struct { int kind, phase, id, key; uint32_t unicode; bool down; float x, y; } event;
+           enum { EV_TOUCH, EV_KEY };
+           static pthread_mutex_t q_lock = PTHREAD_MUTEX_INITIALIZER;
+           static event q[256];
+          @@ -198,6 +198,11 @@ static void enqueue(event e)
+               pthread_mutex_unlock(&q_lock);
+           }
+           
+          +void tl_godot_type_scalar(uint32_t scalar)
+          +{
+          +    enqueue((event){ .kind = EV_KEY, .unicode = scalar, .down = true });
+          +}
+          +
+           void tl_godot_touch(int phase, int id, float x, float y) { enqueue((event){ .kind = EV_TOUCH, .phase = phase, .id = id, .x = x, .y = y }); }
+           void tl_godot_key(int keycode, bool down) { enqueue((event){ .kind = EV_KEY, .key = keycode, .down = down }); }
+           
+          @@ -266,12 +271,12 @@ static void send_key(const event *e)
+                   typedef void (*key4_fn)(void *env, void *cls, int phys, int uni, int label, uint8_t pressed, uint8_t echo);
+                   static key4_fn fn;
+                   if (!fn) fn = (key4_fn)native_of("key", "(IIIZZ)V");
+          -        if (fn) fn(tl_jni_env(), tl_jni_class_object(LIB), e->key, 0, e->key, e->down, 0);
+          +        if (fn) fn(tl_jni_env(), tl_jni_class_object(LIB), e->key, e->unicode, e->key, e->down, 0);
+               } else {
+                   typedef void (*key3_fn)(void *env, void *cls, int code, int scan, int uni, uint8_t pressed);
+                   static key3_fn fn;
+                   if (!fn) fn = (key3_fn)native_of("key", "(IIIZ)V");
+          -        if (fn) fn(tl_jni_env(), tl_jni_class_object(LIB), e->key, e->key, 0, e->down);
+          +        if (fn) fn(tl_jni_env(), tl_jni_class_object(LIB), e->key, e->key, e->unicode, e->down);
+               }
+           }
+           
+          diff --git a/src/translation-layer-next/husk-tl-godot.h b/src/translation-layer-next/husk-tl-godot.h
+          index e21bd31..f80298d 100644
+          --- a/src/translation-layer-next/husk-tl-godot.h
+          +++ b/src/translation-layer-next/husk-tl-godot.h
+          @@ -42,6 +42,8 @@ void tl_godot_quit(void);
+           void tl_godot_touch(int phase, int id, float x, float y);
+           /* An Android key code, pressed and released (4 is Back). */
+           void tl_godot_key(int keycode, bool down);
+          +void tl_godot_type_scalar(uint32_t scalar);
+          +void tl_godot_set_keyboard_handler(void (*handler)(bool show));
+           
+           typedef struct tl_godot_perf { double fps, mean_ms, max_ms; } tl_godot_perf;
+           void tl_godot_perf_snapshot(tl_godot_perf *out);
+          diff --git a/src/translation-layer-next/husk-tl-jni-godot.c b/src/translation-layer-next/husk-tl-jni-godot.c
+          index 597dba8..bfe6d27 100644
+          --- a/src/translation-layer-next/husk-tl-jni-godot.c
+          +++ b/src/translation-layer-next/husk-tl-jni-godot.c
+          @@ -61,6 +61,27 @@ static void mkdirs(const char *path)
+           
+           /* --------------------------------------------------------------- GodotIO */
+           
+          +static pthread_mutex_t keyboard_lock = PTHREAD_MUTEX_INITIALIZER;
+          +static void (*keyboard_handler)(bool);
+          +
+          +void tl_godot_set_keyboard_handler(void (*handler)(bool))
+          +{
+          +    pthread_mutex_lock(&keyboard_lock);
+          +    keyboard_handler = handler;
+          +    pthread_mutex_unlock(&keyboard_lock);
+          +}
+          +
+          +static void request_keyboard(bool show)
+          +{
+          +    pthread_mutex_lock(&keyboard_lock);
+          +    void (*handler)(bool) = keyboard_handler;
+          +    pthread_mutex_unlock(&keyboard_lock);
+          +    if (handler) handler(show);
+          +}
+          +
+          +static void IO_showKeyboard(tl_jcall *c) { (void)c; request_keyboard(true); }
+          +static void IO_hideKeyboard(tl_jcall *c) { (void)c; request_keyboard(false); }
+          +
+           static void IO_dataDir(tl_jcall *c) { c->ret = vl(STR(G.files)); }
+           static void IO_cacheDir(tl_jcall *c) { c->ret = vl(STR(G.cache)); }
+           static void IO_locale(tl_jcall *c) { c->ret = vl(STR("en_US")); }
+          @@ -355,8 +376,8 @@ static const tl_jhle k_godot[] = {
+               M(IO, "getSystemDir", "(IZ)Ljava/lang/String;", IO_systemDir), M(IO, "openURI", "(Ljava/lang/String;)I", IO_openURI),
+               M(IO, "getWindowSafeArea", "()[I", IO_safeArea), M(IO, "getDisplaySafeArea", "()[I", IO_safeArea),
+               M(IO, "getDisplayCutouts", "()[I", IO_cutouts),
+          -    M(IO, "showKeyboard", "(Ljava/lang/String;IIII)V", Noop), M(IO, "showKeyboard", "(Ljava/lang/String;ZIII)V", Noop),
+          -    M(IO, "hideKeyboard", "()V", Noop), M(IO, "hasHardwareKeyboard", "()Z", RetFalse),
+          +    M(IO, "showKeyboard", "(Ljava/lang/String;IIII)V", IO_showKeyboard), M(IO, "showKeyboard", "(Ljava/lang/String;ZIII)V", IO_showKeyboard),
+          +    M(IO, "hideKeyboard", "()V", IO_hideKeyboard), M(IO, "hasHardwareKeyboard", "()Z", RetFalse),
+           
+               M(FA, "fileOpen", "(Ljava/lang/String;I)I", FA_open), M(FA, "fileClose", "(I)V", FA_close),
+               M(FA, "fileGetSize", "(I)J", FA_size), M(FA, "fileGetPosition", "(I)J", FA_pos),
+          PATCH
+          git apply --check "$RUNNER_TEMP/keyboard.patch"
+          git apply "$RUNNER_TEMP/keyboard.patch"
+      - name: Prepare Husk 3.4 frameworks and resources
+        run: |
+          set -euo pipefail
+          brew install xcodegen qemu
+          rustup target add aarch64-apple-ios
+          curl -fL --retry 3 https://github.com/Leviidev/Husk/releases/download/3.4/Husk.ipa -o "$RUNNER_TEMP/base.ipa"
+          ditto -x -k "$RUNNER_TEMP/base.ipa" "$RUNNER_TEMP/base"
+          app="$RUNNER_TEMP/base/Payload/Husk.app"
+          lib=build/ios-arm64/lib
+          angle=build/ios-arm64/sysroot/lib
+          bios=third_party/build/qemu-10.0.12-utm/pc-bios
+          mkdir -p "$lib" "$angle" "$bios" guests/phase0
+          cp "$app/Frameworks/libqemu-aarch64-softmmu.dylib" "$app/Frameworks/libhuskps4.dylib" "$lib/"
+          cp "$app/Frameworks/libANGLE-shared.dylib" "$angle/"
+          xcodebuild -create-xcframework -framework "$app/Frameworks/MoltenVK.framework" -output "$PWD/$lib/MoltenVK.xcframework"
+          cp "$app/vmlinuz-virt" "$app/initramfs-virt" guests/phase0/
+          cp "$app/pc-bios/"*.rom "$bios/"
+          bzip2 -c "$app/edk2-aarch64-code.fd" > "$bios/edk2-aarch64-code.fd.bz2"
+          cp -R "$app/android-system" "$app/java-runtime" build/
+          ./scripts/build_rppairing_ios.sh
+      - name: Build patched app and package IPA
+        run: |
+          mkdir -p build/output
+          ./scripts/package_ipa.sh "$PWD/build/output/Husk.ipa"
+          unzip -tq build/output/Husk.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Husk-3.4-Godot-keyboard
+          path: build/output/Husk.ipa
+          if-no-files-found: error
