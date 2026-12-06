@@ -1,0 +1,72 @@
+name: Build Husk 3.4 Chinese IME
+on:
+  push:
+    branches: [codex/husk-3.4-chinese-ime]
+    paths:
+      - patches/Husk-3.4-Chinese-IME.patch
+      - .github/workflows/build-husk-chinese-ime.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Leviidev/Husk
+          ref: acfd7bcb6d1d2f6655a24e43d1d6f87cf142667a
+          path: upstream
+          persist-credentials: false
+      - name: Apply Chinese IME patch
+        working-directory: upstream
+        run: |
+          git apply --check ../patches/Husk-3.4-Chinese-IME.patch
+          git apply --index ../patches/Husk-3.4-Chinese-IME.patch
+          git -c user.name='Husk build' -c user.email='build@users.noreply.github.com' commit -m 'Support Chinese IME in Java translation layer'
+      - name: Stage Husk 3.4 dependencies
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          brew install xcodegen qemu
+          rustup target add aarch64-apple-ios
+          curl -fL --retry 3 https://github.com/Leviidev/Husk/releases/download/3.4/Husk.ipa -o "$RUNNER_TEMP/base.ipa"
+          printf '%s  %s\n' 3907f099d91411c24d703d825276102d2ba213c628cd6701fb977c25fe398fab "$RUNNER_TEMP/base.ipa" | shasum -a 256 -c -
+          ditto -x -k "$RUNNER_TEMP/base.ipa" "$RUNNER_TEMP/base"
+          app="$RUNNER_TEMP/base/Payload/Husk.app"
+          lib=build/ios-arm64/lib
+          angle=build/ios-arm64/sysroot/lib
+          bios=third_party/build/qemu-10.0.12-utm/pc-bios
+          mkdir -p "$lib" "$angle" "$bios" guests/phase0
+          cp "$app/Frameworks/libqemu-aarch64-softmmu.dylib" "$app/Frameworks/libhuskps4.dylib" "$lib/"
+          cp "$app/Frameworks/libANGLE-shared.dylib" "$angle/"
+          xcodebuild -create-xcframework -framework "$app/Frameworks/MoltenVK.framework" -output "$PWD/$lib/MoltenVK.xcframework"
+          cp "$app/vmlinuz-virt" "$app/initramfs-virt" guests/phase0/
+          cp "$app/pc-bios/"*.rom "$bios/"
+          bzip2 -c "$app/edk2-aarch64-code.fd" > "$bios/edk2-aarch64-code.fd.bz2"
+          cp -R "$app/android-system" "$app/java-runtime" build/
+          ./scripts/build_rppairing_ios.sh
+      - name: Build and verify IPA
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          mkdir -p build/output
+          export DD="$RUNNER_TEMP/husk-chinese-ime"
+          ipa=build/output/Husk-3.4-Chinese-IME.ipa
+          ./scripts/package_ipa.sh "$PWD/$ipa"
+          unzip -tq "$ipa"
+          unzip -p "$ipa" Payload/Husk.app/java-runtime/husk-framework.dex | cmp - build/java-runtime/husk-framework.dex
+          unzip -p "$ipa" Payload/Husk.app/Husk > "$RUNNER_TEMP/patched-executable"
+          if cmp -s "$RUNNER_TEMP/patched-executable" "$RUNNER_TEMP/base/Payload/Husk.app/Husk"; then
+            echo "The packaged executable matches the unpatched release." >&2
+            exit 1
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Husk-3.4-Chinese-IME
+          path: upstream/build/output/Husk-3.4-Chinese-IME.ipa
+          if-no-files-found: error
