@@ -1,0 +1,783 @@
+diff --git a/src/app/Husk/TLUnityView.swift b/src/app/Husk/TLUnityView.swift
+index 355cee4..b249e15 100644
+--- a/src/app/Husk/TLUnityView.swift
++++ b/src/app/Husk/TLUnityView.swift
+@@ -21,6 +21,46 @@ enum TLNativeEngine {
+     case flutter   // A Flutter app: the engine and the app's Dart run natively, Impeller draws through ANGLE; portrait unless the manifest says
+ }
+ 
++/// UIKit keeps the IME's marked text here. The Android input connection owns
++/// the actual text and selection, and receives only committed input.
++private final class JavaKeyboardField: UITextField, UITextFieldDelegate {
++    @objc func forwardCommittedText() {
++        guard isFirstResponder, markedTextRange == nil, let value = text, !value.isEmpty else { return }
++        text = ""
++        husk_java_insert_text(value)
++    }
++
++    override func unmarkText() {
++        super.unmarkText()
++        forwardCommittedText()
++    }
++
++    override func deleteBackward() {
++        if hasText || markedTextRange != nil {
++            super.deleteBackward()
++        } else {
++            husk_java_delete_backward()
++        }
++    }
++
++    func textFieldShouldReturn(_ textField: UITextField) -> Bool {
++        if markedTextRange != nil {
++            unmarkText()
++        } else {
++            forwardCommittedText()
++            husk_java_text_action()
++        }
++        return false
++    }
++
++    override func resignFirstResponder() -> Bool {
++        text = ""
++        return super.resignFirstResponder()
++    }
++
++    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool { false }
++}
++
+ /// A Unity game's screen: one CAMetalLayer that the game's own GL (ANGLE over Metal) presents into.
+ ///
+ /// Nothing is copied or composed here. The runtime hands the layer to EGL as the game's window; the
+@@ -60,6 +100,7 @@ final class TLUnityUIView: UIView, UIKeyInput {
+     /// mean time one frame takes it. Refreshed once a second from the runtime's own counters.
+     private let stats = UILabel()
+     private var statsTimer: Timer?
++    private var javaKeyboard: JavaKeyboardField?
+ 
+     /// Called when three fingers tap at once: the way back to the interface while it is hidden.
+     var onThreeFingerTap: (() -> Void)?
+@@ -112,6 +153,20 @@ final class TLUnityUIView: UIView, UIKeyInput {
+             TLUnityUIView.installGameActivityKeyboardHandler()
+         } else if engine == .java {
+             TLUnityUIView.cocosView = self
++            let field = JavaKeyboardField(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
++            field.textColor = .clear
++            field.tintColor = .clear
++            field.isAccessibilityElement = false
++            field.keyboardAppearance = .dark
++            field.autocorrectionType = .no
++            field.spellCheckingType = .no
++            field.smartQuotesType = .no
++            field.smartDashesType = .no
++            field.smartInsertDeleteType = .no
++            field.delegate = field
++            field.addTarget(field, action: #selector(JavaKeyboardField.forwardCommittedText), for: .editingChanged)
++            addSubview(field)
++            javaKeyboard = field
+             TLUnityUIView.installJavaHandlers()
+             // Android's back gesture: a swipe in from the left edge.
+             let back = UIScreenEdgePanGestureRecognizer(target: self, action: #selector(edgeSwiped(_:)))
+@@ -187,7 +242,7 @@ final class TLUnityUIView: UIView, UIKeyInput {
+         if engine == .java {
+             let k = contentScaleFactor, inset = windowed ? UIEdgeInsets.zero : window.safeAreaInsets
+             husk_java_set_insets(Int32(inset.left * k), Int32(inset.top * k), Int32(inset.right * k), Int32(inset.bottom * k), Int32((covered * k).rounded()))
+-            if hiding, isFirstResponder == false { husk_java_keyboard_closed() }
++            if hiding, javaKeyboard?.isFirstResponder != true { husk_java_keyboard_closed() }
+             return
+         }
+         husk_flutter_set_keyboard_inset(Int32((covered * contentScaleFactor).rounded()))
+@@ -244,6 +299,7 @@ final class TLUnityUIView: UIView, UIKeyInput {
+             statsTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in self?.updateStats() }
+         } else {
+             husk_unity_set_paused(true)
++            javaKeyboard?.resignFirstResponder()
+             if isFirstResponder { resignFirstResponder() }
+         }
+         setNeedsLayout()
+@@ -341,7 +397,7 @@ final class TLUnityUIView: UIView, UIKeyInput {
+ 
+     /// A game asks for the keyboard when its text field is tapped. The keyboard belongs to this view; what it types goes
+     /// to the game, and a strip above the keyboard shows the text, because in landscape the keyboard covers the game's field.
+-    override var canBecomeFirstResponder: Bool { engine == .cocos || engine == .sdl || engine == .minecraft || engine == .flutter || engine == .java || engine == .unity }
++    override var canBecomeFirstResponder: Bool { engine == .cocos || engine == .sdl || engine == .minecraft || engine == .flutter || engine == .unity }
+     var hasText: Bool { true }
+     var autocorrectionType: UITextAutocorrectionType = .no
+     var autocapitalizationType: UITextAutocapitalizationType = .none
+@@ -385,10 +441,23 @@ final class TLUnityUIView: UIView, UIKeyInput {
+     var openedByHand = false
+ 
+     /// Whether the screen's keyboard button can do anything for this engine.
+-    var offersKeyboardButton: Bool { canBecomeFirstResponder }
++    var offersKeyboardButton: Bool { javaKeyboard != nil || canBecomeFirstResponder }
+ 
+     /// The keyboard button: opens the keyboard when it is away (for an app that never asks for it), puts it away when it is up.
+     func toggleKeyboardByHand() {
++        if let field = javaKeyboard {
++            if field.isFirstResponder {
++                field.resignFirstResponder()
++            } else {
++                field.keyboardType = .default
++                field.isSecureTextEntry = false
++                field.returnKeyType = .default
++                field.autocapitalizationType = .none
++                field.autocorrectionType = .no
++                field.becomeFirstResponder()
++            }
++            return
++        }
+         if isFirstResponder { _ = resignFirstResponder(); return }
+         openedByHand = true
+         keyboardType = .default
+@@ -427,11 +496,6 @@ final class TLUnityUIView: UIView, UIKeyInput {
+ 
+     func insertText(_ text: String) {
+         if openedByHand, engine == .sdl { pressSDLKeys(text); return }
+-        if engine == .java {
+-            // The app's own text field shows what is typed; Return is the field's action (a new line in a multi-line one).
+-            if text == "\n" { husk_java_text_action() } else { husk_java_insert_text(text) }
+-            return
+-        }
+         if engine == .flutter {
+             // Flutter's field draws the text itself: no strip over the keyboard, and Return is the field's action.
+             if text == "\n", !husk_flutter_text_multiline() { husk_flutter_text_action() } else { husk_flutter_insert_text(text) }
+@@ -454,7 +518,6 @@ final class TLUnityUIView: UIView, UIKeyInput {
+ 
+     func deleteBackward() {
+         if openedByHand, engine == .sdl { husk_sdl_key(67, 1); husk_sdl_key(67, 0); return }   // KEYCODE_DEL
+-        if engine == .java { husk_java_delete_backward(); return }
+         if engine == .flutter { husk_flutter_delete_backward(); return }
+         if engine == .unity { husk_unity_delete_backward() }
+         if !typed.isEmpty { typed.removeLast() }
+@@ -506,28 +569,41 @@ final class TLUnityUIView: UIView, UIKeyInput {
+     static func installJavaHandlers() {
+         husk_java_set_host({ show, inputType, imeOptions in
+             DispatchQueue.main.async {
+-                guard let view = TLUnityUIView.cocosView, view.engine == .java else { return }
+-                guard show != 0 else { view.resignFirstResponder(); return }
++                guard let field = TLUnityUIView.cocosView?.javaKeyboard, field.window != nil else { return }
++                guard show != 0 else { field.resignFirstResponder(); return }
+                 let cls = inputType & 0xF, variation = inputType & 0xFF0
++                let keyboardType: UIKeyboardType
+                 switch cls {
+-                case 2: view.keyboardType = variation == 0x10 ? .numberPad : .decimalPad           // number (password: digits only)
+-                case 3: view.keyboardType = .phonePad
+-                case 4: view.keyboardType = .numbersAndPunctuation
+-                default: view.keyboardType = variation == 0x20 || variation == 0xD0 ? .emailAddress : variation == 0x10 ? .URL : .default
++                case 2: keyboardType = variation == 0x10 ? .numberPad : .decimalPad           // number (password: digits only)
++                case 3: keyboardType = .phonePad
++                case 4: keyboardType = .numbersAndPunctuation
++                default: keyboardType = variation == 0x20 || variation == 0xD0 ? .emailAddress : variation == 0x10 ? .URL : .default
+                 }
+-                view.isSecureTextEntry = (cls == 1 && (variation == 0x80 || variation == 0xE0)) || (cls == 2 && variation == 0x10)
++                let secure = (cls == 1 && (variation == 0x80 || variation == 0xE0)) || (cls == 2 && variation == 0x10)
+                 let multiLine = cls == 1 && inputType & 0x20000 != 0
++                let returnKey: UIReturnKeyType
+                 switch imeOptions & 0xFF {
+-                case 2: view.returnKeyType = .go
+-                case 3: view.returnKeyType = .search
+-                case 4: view.returnKeyType = .send
+-                case 5: view.returnKeyType = .next
+-                default: view.returnKeyType = multiLine ? .default : .done
++                case 2: returnKey = .go
++                case 3: returnKey = .search
++                case 4: returnKey = .send
++                case 5: returnKey = .next
++                default: returnKey = multiLine ? .default : .done
+                 }
+                 let caps = inputType & 0x7000
+-                view.autocapitalizationType = cls != 1 || view.isSecureTextEntry ? .none : caps & 0x1000 != 0 ? .allCharacters : caps & 0x2000 != 0 ? .words : caps & 0x4000 != 0 ? .sentences : .none
+-                view.autocorrectionType = cls == 1 && inputType & 0x8000 != 0 ? .yes : .no
+-                view.openedByHand = false; if view.isFirstResponder { view.reloadInputViews() } else { view.becomeFirstResponder() }
++                let capitalization: UITextAutocapitalizationType = cls != 1 || secure ? .none : caps & 0x1000 != 0 ? .allCharacters : caps & 0x2000 != 0 ? .words : caps & 0x4000 != 0 ? .sentences : .none
++                let correction: UITextAutocorrectionType = cls == 1 && inputType & 0x8000 != 0 ? .yes : .no
++                let traitsChanged = field.keyboardType != keyboardType || field.isSecureTextEntry != secure ||
++                    field.returnKeyType != returnKey || field.autocapitalizationType != capitalization ||
++                    field.autocorrectionType != correction
++                if traitsChanged {
++                    field.keyboardType = keyboardType
++                    field.isSecureTextEntry = secure
++                    field.returnKeyType = returnKey
++                    field.autocapitalizationType = capitalization
++                    field.autocorrectionType = correction
++                }
++                if !field.isFirstResponder { field.becomeFirstResponder() }
++                else if traitsChanged { field.reloadInputViews() }
+             }
+         }, { text in
+             guard let text else { return }
+diff --git a/src/translation-layer-next/husk-tl-file-audio.h b/src/translation-layer-next/husk-tl-file-audio.h
+new file mode 100644
+index 0000000..a3c74c1
+--- /dev/null
++++ b/src/translation-layer-next/husk-tl-file-audio.h
+@@ -0,0 +1,23 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#ifndef HUSK_TL_FILE_AUDIO_H
++#define HUSK_TL_FILE_AUDIO_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++void *tl_file_audio_open_fd(int fd, int64_t offset, int64_t length);
++void *tl_file_audio_open_uri(const char *uri);
++void tl_file_audio_close(void *handle);
++bool tl_file_audio_play(void *handle);
++void tl_file_audio_pause(void *handle);
++bool tl_file_audio_playing(void *handle);
++double tl_file_audio_duration(void *handle);
++double tl_file_audio_position(void *handle);
++void tl_file_audio_seek(void *handle, double seconds);
++void tl_file_audio_loop(void *handle, bool loop);
++void tl_file_audio_volume(void *handle, float gain);
++
++void tl_opensles_pause_files(bool paused);
++void tl_opensles_reset_files(void);
++
++#endif
+diff --git a/src/translation-layer-next/husk-tl-file-audio.m b/src/translation-layer-next/husk-tl-file-audio.m
+new file mode 100644
+index 0000000..0ea46b0
+--- /dev/null
++++ b/src/translation-layer-next/husk-tl-file-audio.m
+@@ -0,0 +1,109 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#import <AVFoundation/AVFoundation.h>
++#include <errno.h>
++#include <stdio.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++#include "husk-tl-file-audio.h"
++#include "husk-tl-bionic.h"
++#include "husk-tl-internal.h"
++#include "husk-tl-ld.h"
++
++const char *tl_path_resolve(const char *path, char *buf, size_t n);
++
++/* The native audio mixer plays file audio alongside the game's PCM queue. */
++static void *prepare(AVAudioPlayer *player, NSError *error)
++{
++    if (!player || ![player prepareToPlay]) {
++        tl_log_line("opensl: cannot prepare file audio (error %ld)", (long)error.code);
++        return NULL;
++    }
++    return (__bridge_retained void *)player;
++}
++
++void *tl_file_audio_open_fd(int fd, int64_t offset, int64_t length)
++{
++    @autoreleasepool {
++        struct stat st;
++        if (offset < 0 || fstat(fd, &st) || offset >= st.st_size) return NULL;
++        int64_t available = st.st_size - offset;
++        if (length == -1) length = available;
++        if (length <= 0 || length > available || length > (64 << 20)) return NULL;
++        NSMutableData *data = [NSMutableData dataWithLength:(NSUInteger)length];
++        uint8_t *bytes = data.mutableBytes;
++        if (!bytes) return NULL;
++        size_t total = 0;
++        while (total < (size_t)length) {
++            ssize_t count = pread(fd, bytes + total, (size_t)length - total, offset + (int64_t)total);
++            if (count < 0 && errno == EINTR) continue;
++            if (count <= 0) return NULL;
++            total += (size_t)count;
++        }
++        NSError *error = nil;
++        AVAudioPlayer *player = [[AVAudioPlayer alloc] initWithData:data error:&error];
++        return prepare(player, error);
++    }
++}
++
++static AVAudioPlayer *asset_player(const char *name, NSError **error)
++{
++    char path[1024];
++    int n = snprintf(path, sizeof(path), "%s%s", strncmp(name, "assets/", 7) ? "assets/" : "", name);
++    if (n < 0 || (size_t)n >= sizeof(path)) return nil;
++    for (int i = 0; ; i++) {
++        const tl_zip *zip = tl_ld_apk_at(i);
++        if (!zip) return nil;
++        const tl_zip_entry *entry = tl_zip_find(zip, path);
++        if (!entry) continue;
++        const uint8_t *bytes;
++        bool owned;
++        size_t size;
++        char message[128];
++        if (!tl_zip_data(zip, entry, 64 << 20, &bytes, &size, &owned, message, sizeof(message))) return nil;
++        NSData *data = owned ? [NSData dataWithBytesNoCopy:(void *)bytes length:size freeWhenDone:YES]
++                             : [NSData dataWithBytes:bytes length:size];
++        return [[AVAudioPlayer alloc] initWithData:data error:error];
++    }
++}
++
++void *tl_file_audio_open_uri(const char *uri)
++{
++    @autoreleasepool {
++        if (!uri || !uri[0]) return NULL;
++        NSError *error = nil;
++        char decoded[4096];
++        const char *assetPrefix = "file:///android_asset/";
++        size_t prefixLength = strlen(assetPrefix);
++        if (!strncmp(uri, assetPrefix, prefixLength)) {
++            AVAudioPlayer *player = asset_player(uri + prefixLength, &error);
++            return prepare(player, error);
++        }
++        if (!strncmp(uri, "file://", 7)) {
++            NSURL *url = [NSURL URLWithString:[NSString stringWithUTF8String:uri]];
++            if (!url.fileURL || (url.host.length && ![url.host isEqualToString:@"localhost"])) return NULL;
++            if (![url.path getFileSystemRepresentation:decoded maxLength:sizeof(decoded)]) return NULL;
++            uri = decoded;
++        } else if (strstr(uri, "://")) {
++            return NULL;
++        }
++        if (!uri || !uri[0]) return NULL;
++        char resolved[4096];
++        NSString *path = [NSString stringWithUTF8String:tl_path_resolve(uri, resolved, sizeof(resolved))];
++        AVAudioPlayer *player = path ? [[AVAudioPlayer alloc] initWithContentsOfURL:[NSURL fileURLWithPath:path] error:&error] : nil;
++        if (!player && uri[0] != '/') player = asset_player(uri, &error);
++        return prepare(player, error);
++    }
++}
++
++#define PLAYER ((__bridge AVAudioPlayer *)handle)
++void tl_file_audio_close(void *handle) { AVAudioPlayer *player = (__bridge_transfer AVAudioPlayer *)handle; [player stop]; }
++bool tl_file_audio_play(void *handle) { @autoreleasepool { return [PLAYER play]; } }
++void tl_file_audio_pause(void *handle) { [PLAYER pause]; }
++bool tl_file_audio_playing(void *handle) { return PLAYER.playing; }
++double tl_file_audio_duration(void *handle) { return PLAYER.duration; }
++double tl_file_audio_position(void *handle) { return PLAYER.currentTime; }
++void tl_file_audio_seek(void *handle, double seconds) { PLAYER.currentTime = seconds; }
++void tl_file_audio_loop(void *handle, bool loop) { PLAYER.numberOfLoops = loop ? -1 : 0; }
++void tl_file_audio_volume(void *handle, float gain) { PLAYER.volume = gain; }
+diff --git a/src/translation-layer-next/husk-tl-opensles.c b/src/translation-layer-next/husk-tl-opensles.c
+index 8c548b5..8219b10 100644
+--- a/src/translation-layer-next/husk-tl-opensles.c
++++ b/src/translation-layer-next/husk-tl-opensles.c
+@@ -1,6 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ /*
+- * OpenSL ES, the way Unreal Engine plays through it: an engine, an output mix, and one player fed from an Android simple buffer queue.
++ * OpenSL ES players for Android simple buffer queues and local audio files.
+  * The player's thread takes each queued buffer in turn, hands the samples to the host audio (tl_cocos_audio_hook, which blocks until the
+  * speakers have room -- that is what paces the game's mixer) and then calls the game's callback so it can queue the next one.
+  *
+@@ -8,6 +8,7 @@
+  * dereferences, and the interface the guest is given is the address of that pointer. Recording, effects and 3D audio are not offered.
+  */
+ #include <pthread.h>
++#include <math.h>
+ #include <stdatomic.h>
+ #include <stdbool.h>
+ #include <stddef.h>
+@@ -18,6 +19,7 @@
+ #include <unistd.h>
+ 
+ #include "husk-tl-bionic.h"
++#include "husk-tl-file-audio.h"
+ 
+ extern void (*tl_cocos_audio_hook)(const int16_t *samples, int frames, int channels, int rate);
+ 
+@@ -26,7 +28,9 @@ enum {
+     SL_PLAYING = 3, SL_PAUSED = 2, SL_STOPPED = 1,
+     SL_OBJECT_UNREALIZED = 1, SL_OBJECT_REALIZED = 2,
+     SL_DATAFORMAT_PCM = 2, SL_DATALOCATOR_BUFFERQUEUE = 6, SL_DATALOCATOR_ANDROIDSIMPLEBUFFERQUEUE = 0x800007BD,
++    SL_DATALOCATOR_URI = 1, SL_DATALOCATOR_ANDROIDFD = 0x800007BC, SL_HEADATEND = 1,
+ };
++#define SL_TIME_UNKNOWN UINT32_MAX
+ 
+ /* The interface identifiers are compared by address; the guest imports them as variables holding a pointer to one of these. */
+ typedef struct { uint32_t time_low; uint16_t time_mid, time_hi, clock; uint8_t node[6]; } sl_iid;
+@@ -41,8 +45,7 @@ static const sl_iid *const g_SL_IID_ENGINE = &k_iid_engine, *const g_SL_IID_PLAY
+                     *const g_SL_IID_BUFFERQUEUE = &k_iid_bq, *const g_SL_IID_ANDROIDSIMPLEBUFFERQUEUE = &k_iid_asbq,
+                     *const g_SL_IID_ANDROIDCONFIGURATION = &k_iid_androidcfg, *const g_SL_IID_RECORD = &k_iid_record;
+ 
+-/* the rest of the standard interface identifiers: GetInterface answers SL_RESULT_FEATURE_UNSUPPORTED for them, but a guest that looks
+- * them up (dlsym of the variable) must find one */
++/* Optional identifiers, including ones a guest can look up even if unavailable. */
+ static const sl_iid k_iid_x_null = { 0xec7178ec, 0xe5e1, 0x4432, 0xa3f4, { 0x46, 0x57, 0xe6, 0x79, 0x52, 0x10 } };
+ static const sl_iid *const g_SL_IID_NULL = &k_iid_x_null;
+ static const sl_iid k_iid_x_object = { 0x79216360, 0xddd7, 0x11db, 0xac16, { 0x00, 0x02, 0xa5, 0xd5, 0xc5, 0x1b } };
+@@ -118,7 +121,7 @@ typedef struct sl_object {
+     int kind;
+     int state;
+     /* the interfaces an object can hand out */
+-    const void *vt_engine, *vt_play, *vt_volume, *vt_bq, *vt_config;
++    const void *vt_engine, *vt_play, *vt_volume, *vt_bq, *vt_config, *vt_seek, *vt_prefetch;
+     /* a player's queue */
+     pthread_mutex_t mu;
+     struct { const void *data; uint32_t size; } q[MAX_QUEUE];
+@@ -131,8 +134,19 @@ typedef struct sl_object {
+     atomic_bool thread_run;
+     pthread_t thread;
+     bool thread_started;
++    void *file;
++    struct sl_object *next_file;
++    bool file_active, destroy_on_worker, reset_owned, loop, muted;
++    int16_t level;
++    uint32_t play_events;
++    void (*play_cb)(void *caller, void *ctx, uint32_t event);
++    void *play_ctx;
+ } sl_object;
+ 
++static pthread_mutex_t files_mu = PTHREAD_MUTEX_INITIALIZER;
++static sl_object *files;
++static atomic_bool files_paused;
++
+ static sl_object *obj_of_object(const void *itf) { return (sl_object *)itf; }
+ #define OBJ_FROM(itf, field) ((sl_object *)((const char *)(itf) - offsetof(sl_object, field)))
+ 
+@@ -147,19 +161,41 @@ static uint32_t o_GetInterface(const void *self, const sl_iid *iid, const void *
+     if (iid == &k_iid_engine && o->kind == K_ENGINE) { *out = &o->vt_engine; return SL_OK; }
+     if (iid == &k_iid_play && o->kind == K_PLAYER) { *out = &o->vt_play; return SL_OK; }
+     if (iid == &k_iid_volume && (o->kind == K_PLAYER || o->kind == K_MIX)) { *out = &o->vt_volume; return SL_OK; }
+-    if ((iid == &k_iid_asbq || iid == &k_iid_bq) && o->kind == K_PLAYER) { *out = &o->vt_bq; return SL_OK; }
++    if ((iid == &k_iid_asbq || iid == &k_iid_bq) && o->vt_bq) { *out = &o->vt_bq; return SL_OK; }
+     if (iid == &k_iid_androidcfg && o->kind == K_PLAYER) { *out = &o->vt_config; return SL_OK; }
++    if (iid == &k_iid_x_seek && o->vt_seek) { *out = &o->vt_seek; return SL_OK; }
++    if (iid == &k_iid_x_prefetchstatus && o->vt_prefetch) { *out = &o->vt_prefetch; return SL_OK; }
+     *out = NULL;
+     return SL_FEATURE_UNSUPPORTED;
+ }
+ static uint32_t o_RegisterCallback(const void *self, void *cb, void *ctx) { (void)self; (void)cb; (void)ctx; return SL_OK; }
+ static void o_AbortAsyncOperation(const void *self) { (void)self; }
+ static void player_stop_thread(sl_object *o);
++static void free_player(sl_object *o)
++{
++    if (o->file) tl_file_audio_close(o->file);
++    pthread_mutex_destroy(&o->mu);
++    free(o);
++}
+ static void o_Destroy(const void *self)
+ {
+     sl_object *o = obj_of_object(self);
++    if (o->file) {
++        pthread_mutex_lock(&files_mu);
++        if (o->reset_owned) { pthread_mutex_unlock(&files_mu); return; }
++        sl_object **p = &files;
++        while (*p && *p != o) p = &(*p)->next_file;
++        if (*p) *p = o->next_file;
++        pthread_mutex_unlock(&files_mu);
++        if (o->thread_started && pthread_equal(pthread_self(), o->thread)) {
++            atomic_store(&o->thread_run, false);
++            o->destroy_on_worker = true;
++            pthread_detach(o->thread);
++            return;
++        }
++    }
+     if (o->kind == K_PLAYER) player_stop_thread(o);
+-    free(o);
++    free_player(o);
+ }
+ static uint32_t o_SetPriority(const void *self, int32_t p, uint32_t pre) { (void)self; (void)p; (void)pre; return SL_OK; }
+ static uint32_t o_GetPriority(const void *self, int32_t *p, uint32_t *pre) { (void)self; if (p) *p = 0; if (pre) *pre = 0; return SL_OK; }
+@@ -178,6 +214,27 @@ static sl_object *new_object(int kind)
+ }
+ 
+ /* ---- SLPlayItf and the player's thread */
++static void *file_pump(void *arg)
++{
++    sl_object *o = arg;
++    pthread_setname_np("opensl-file");
++    while (atomic_load(&o->thread_run)) {
++        usleep(50000);
++        pthread_mutex_lock(&o->mu);
++        void (*callback)(void *, void *, uint32_t) = NULL;
++        void *ctx = NULL;
++        if (atomic_load(&o->thread_run) && o->file_active && !tl_file_audio_playing(o->file)) {
++            o->file_active = false;
++            atomic_store(&o->play_state, SL_PAUSED);
++            if (o->play_events & SL_HEADATEND) { callback = o->play_cb; ctx = o->play_ctx; }
++        }
++        pthread_mutex_unlock(&o->mu);
++        if (callback) callback(&o->vt_play, ctx, SL_HEADATEND);
++    }
++    if (o->destroy_on_worker) free_player(o);
++    return NULL;
++}
++
+ static void *player_pump(void *arg)
+ {
+     sl_object *o = arg;
+@@ -205,7 +262,7 @@ static void player_start_thread(sl_object *o)
+     if (o->thread_started) return;
+     atomic_store(&o->thread_run, true);
+     pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 1u << 20);
+-    o->thread_started = pthread_create(&o->thread, &a, player_pump, o) == 0;
++    o->thread_started = pthread_create(&o->thread, &a, o->file ? file_pump : player_pump, o) == 0;
+     pthread_attr_destroy(&a);
+ }
+ static void player_stop_thread(sl_object *o)
+@@ -216,17 +273,141 @@ static void player_stop_thread(sl_object *o)
+     o->thread_started = false;
+ }
+ 
++void tl_opensles_pause_files(bool paused)
++{
++    pthread_mutex_lock(&files_mu);
++    if (atomic_exchange(&files_paused, paused) != paused) {
++        for (sl_object *o = files; o; o = o->next_file) {
++            pthread_mutex_lock(&o->mu);
++            if (atomic_load(&o->play_state) == SL_PLAYING) {
++                if (paused) tl_file_audio_pause(o->file);
++                o->file_active = !paused && tl_file_audio_play(o->file);
++            }
++            pthread_mutex_unlock(&o->mu);
++        }
++    }
++    pthread_mutex_unlock(&files_mu);
++}
++
++void tl_opensles_reset_files(void)
++{
++    pthread_mutex_lock(&files_mu);
++    sl_object *players = files;
++    for (sl_object *o = players; o; o = o->next_file) {
++        o->reset_owned = true;
++        atomic_store(&o->thread_run, false);
++    }
++    files = NULL;
++    pthread_mutex_unlock(&files_mu);
++    while (players) {
++        sl_object *next = players->next_file;
++        player_stop_thread(players);
++        free_player(players);
++        players = next;
++    }
++    atomic_store(&files_paused, false);
++}
++
+ static uint32_t p_SetPlayState(const void *self, uint32_t state)
+ {
+     sl_object *o = OBJ_FROM(self, vt_play);
++    if (o->file) {
++        if (state < SL_STOPPED || state > SL_PLAYING) return SL_PARAMETER_INVALID;
++        pthread_mutex_lock(&o->mu);
++        if (state == SL_PLAYING) {
++            player_start_thread(o);
++            if (!o->thread_started || (!atomic_load(&files_paused) && !tl_file_audio_play(o->file))) {
++                pthread_mutex_unlock(&o->mu);
++                return SL_FEATURE_UNSUPPORTED;
++            }
++            o->file_active = !atomic_load(&files_paused);
++        } else {
++            tl_file_audio_pause(o->file);
++            o->file_active = false;
++            if (state == SL_STOPPED) tl_file_audio_seek(o->file, 0);
++        }
++        atomic_store(&o->play_state, state);
++        pthread_mutex_unlock(&o->mu);
++        return SL_OK;
++    }
+     atomic_store(&o->play_state, (int)state);
+     if (state == SL_PLAYING) player_start_thread(o);
+     return SL_OK;
+ }
+ static uint32_t p_GetPlayState(const void *self, uint32_t *state) { sl_object *o = OBJ_FROM(self, vt_play); if (state) *state = (uint32_t)atomic_load(&o->play_state); return SL_OK; }
+-static uint32_t p_unsupported(void) { return SL_FEATURE_UNSUPPORTED; }
+ static uint32_t p_ok(void) { return SL_OK; }
+-static const void *const k_vt_play[] = { p_SetPlayState, p_GetPlayState, p_unsupported, p_unsupported, p_ok, p_ok, p_ok, p_ok, p_ok, p_ok, p_ok, p_ok };
++static uint32_t file_time(const void *self, uint32_t *ms, bool duration)
++{
++    sl_object *o = OBJ_FROM(self, vt_play);
++    if (!o->file) return SL_FEATURE_UNSUPPORTED;
++    if (!ms) return SL_PARAMETER_INVALID;
++    pthread_mutex_lock(&o->mu);
++    double seconds = duration ? tl_file_audio_duration(o->file) : tl_file_audio_position(o->file);
++    *ms = seconds >= 0 && seconds < SL_TIME_UNKNOWN / 1000.0 ? (uint32_t)(seconds * 1000) : SL_TIME_UNKNOWN;
++    pthread_mutex_unlock(&o->mu);
++    return SL_OK;
++}
++static uint32_t p_GetDuration(const void *self, uint32_t *ms) { return file_time(self, ms, true); }
++static uint32_t p_GetPosition(const void *self, uint32_t *ms) { return file_time(self, ms, false); }
++static uint32_t p_RegisterCallback(const void *self, void (*callback)(void *, void *, uint32_t), void *ctx)
++{
++    sl_object *o = OBJ_FROM(self, vt_play);
++    pthread_mutex_lock(&o->mu);
++    o->play_cb = callback; o->play_ctx = ctx;
++    pthread_mutex_unlock(&o->mu);
++    return SL_OK;
++}
++static uint32_t p_SetEvents(const void *self, uint32_t events)
++{
++    sl_object *o = OBJ_FROM(self, vt_play);
++    pthread_mutex_lock(&o->mu); o->play_events = events; pthread_mutex_unlock(&o->mu);
++    return SL_OK;
++}
++static uint32_t p_GetEvents(const void *self, uint32_t *events)
++{
++    if (!events) return SL_PARAMETER_INVALID;
++    sl_object *o = OBJ_FROM(self, vt_play);
++    pthread_mutex_lock(&o->mu); *events = o->play_events; pthread_mutex_unlock(&o->mu);
++    return SL_OK;
++}
++static const void *const k_vt_play[] = { p_SetPlayState, p_GetPlayState, p_GetDuration, p_GetPosition, p_RegisterCallback, p_SetEvents, p_GetEvents, p_ok, p_ok, p_ok, p_ok, p_ok };
++
++static uint32_t seek_SetPosition(const void *self, uint32_t ms, uint32_t mode)
++{
++    (void)mode;
++    if (ms == SL_TIME_UNKNOWN) return SL_PARAMETER_INVALID;
++    sl_object *o = OBJ_FROM(self, vt_seek);
++    pthread_mutex_lock(&o->mu);
++    tl_file_audio_seek(o->file, fmin(ms / 1000.0, tl_file_audio_duration(o->file)));
++    pthread_mutex_unlock(&o->mu);
++    return SL_OK;
++}
++static uint32_t seek_SetLoop(const void *self, uint32_t enabled, uint32_t start, uint32_t end)
++{
++    if (enabled && (start != 0 || end != SL_TIME_UNKNOWN)) return SL_FEATURE_UNSUPPORTED;
++    sl_object *o = OBJ_FROM(self, vt_seek);
++    pthread_mutex_lock(&o->mu);
++    o->loop = enabled != 0;
++    tl_file_audio_loop(o->file, o->loop);
++    pthread_mutex_unlock(&o->mu);
++    return SL_OK;
++}
++static uint32_t seek_GetLoop(const void *self, uint32_t *enabled, uint32_t *start, uint32_t *end)
++{
++    if (!enabled || !start || !end) return SL_PARAMETER_INVALID;
++    sl_object *o = OBJ_FROM(self, vt_seek);
++    pthread_mutex_lock(&o->mu); *enabled = o->loop; pthread_mutex_unlock(&o->mu);
++    *start = 0; *end = SL_TIME_UNKNOWN;
++    return SL_OK;
++}
++static const void *const k_vt_seek[] = { seek_SetPosition, seek_SetLoop, seek_GetLoop };
++
++/* File players are prepared synchronously before these interfaces are handed out. */
++static uint32_t prefetch_status(const void *self, uint32_t *status)
++{ (void)self; if (!status) return SL_PARAMETER_INVALID; *status = 2; return SL_OK; }
++static uint32_t prefetch_level(const void *self, int16_t *level)
++{ (void)self; if (!level) return SL_PARAMETER_INVALID; *level = 1000; return SL_OK; }
++static const void *const k_vt_prefetch[] = { prefetch_status, prefetch_level, p_ok, p_ok, p_ok, p_ok, p_ok };
+ 
+ /* ---- SLAndroidSimpleBufferQueueItf */
+ static uint32_t q_Enqueue(const void *self, const void *buf, uint32_t size)
+@@ -264,8 +445,43 @@ static uint32_t q_RegisterCallback(const void *self, void (*cb)(void *, void *),
+ }
+ static const void *const k_vt_bq[] = { q_Enqueue, q_Clear, q_GetState, q_RegisterCallback };
+ 
+-/* ---- SLVolumeItf, SLAndroidConfigurationItf: accepted, and nothing done with them */
+-static const void *const k_vt_volume[] = { p_ok, p_ok, p_ok, p_ok, p_ok, p_ok, p_ok, p_ok, p_ok, p_ok, p_ok };
++/* ---- SLVolumeItf */
++static void update_gain(sl_object *o)
++{
++    if (o->file) tl_file_audio_volume(o->file, o->muted ? 0.0f : powf(10.0f, o->level / 2000.0f));
++}
++static uint32_t v_SetLevel(const void *self, int16_t level)
++{
++    sl_object *o = OBJ_FROM(self, vt_volume);
++    if (o->file && level > 0) return SL_PARAMETER_INVALID;
++    pthread_mutex_lock(&o->mu); o->level = level; update_gain(o); pthread_mutex_unlock(&o->mu);
++    return SL_OK;
++}
++static uint32_t v_GetLevel(const void *self, int16_t *level)
++{
++    if (!level) return SL_PARAMETER_INVALID;
++    sl_object *o = OBJ_FROM(self, vt_volume);
++    pthread_mutex_lock(&o->mu); *level = o->level; pthread_mutex_unlock(&o->mu);
++    return SL_OK;
++}
++static uint32_t v_GetMax(const void *self, int16_t *level)
++{ (void)self; if (!level) return SL_PARAMETER_INVALID; *level = 0; return SL_OK; }
++static uint32_t v_SetMute(const void *self, uint32_t mute)
++{
++    sl_object *o = OBJ_FROM(self, vt_volume);
++    pthread_mutex_lock(&o->mu); o->muted = mute != 0; update_gain(o); pthread_mutex_unlock(&o->mu);
++    return SL_OK;
++}
++static uint32_t v_GetMute(const void *self, uint32_t *mute)
++{
++    if (!mute) return SL_PARAMETER_INVALID;
++    sl_object *o = OBJ_FROM(self, vt_volume);
++    pthread_mutex_lock(&o->mu); *mute = o->muted; pthread_mutex_unlock(&o->mu);
++    return SL_OK;
++}
++static const void *const k_vt_volume[] = { v_SetLevel, v_GetLevel, v_GetMax, v_SetMute, v_GetMute, p_ok, p_ok, p_ok, p_ok, p_ok, p_ok };
++
++/* ---- SLAndroidConfigurationItf */
+ static uint32_t c_Config(const void *self, const void *key, const void *value, uint32_t size) { (void)self; (void)key; (void)value; (void)size; return SL_OK; }
+ static const void *const k_vt_config[] = { c_Config, c_Config };
+ 
+@@ -281,18 +497,43 @@ static uint32_t e_CreateMix(const void *self, const void **out, uint32_t n, cons
+ }
+ typedef struct { void *locator; void *format; } sl_data;
+ typedef struct { uint32_t type, channels, rate_mhz, bits, container, mask, endian; } sl_pcm;
++typedef struct { uint32_t type; int32_t fd; int64_t offset, length; } sl_locator_fd;
++typedef struct { uint32_t type; const char *uri; } sl_locator_uri;
+ static uint32_t e_CreateAudioPlayer(const void *self, const void **out, const sl_data *src, const sl_data *snk, uint32_t n, const void *ids, const void *req)
+ {
+     (void)self; (void)snk; (void)n; (void)ids; (void)req;
++    if (!out || !src || !src->locator) return SL_PARAMETER_INVALID;
++    *out = NULL;
++    uint32_t locator = *(const uint32_t *)src->locator;
++    void *file = NULL;
++    if (locator == SL_DATALOCATOR_ANDROIDFD) {
++        const sl_locator_fd *fd = src->locator;
++        file = tl_file_audio_open_fd(fd->fd, fd->offset, fd->length);
++    } else if (locator == SL_DATALOCATOR_URI) {
++        const sl_locator_uri *uri = src->locator;
++        file = tl_file_audio_open_uri(uri->uri);
++    }
++    if (!file && locator != SL_DATALOCATOR_BUFFERQUEUE && locator != SL_DATALOCATOR_ANDROIDSIMPLEBUFFERQUEUE) {
++        tl_log_line("opensl: unsupported or unreadable audio source (locator 0x%x)", locator);
++        return SL_FEATURE_UNSUPPORTED;
++    }
+     sl_object *o = new_object(K_PLAYER);
+-    if (!o) return 3;
+-    o->vt_play = k_vt_play; o->vt_volume = k_vt_volume; o->vt_bq = k_vt_bq; o->vt_config = k_vt_config;
++    if (!o) { if (file) tl_file_audio_close(file); return 3; }
++    o->vt_play = k_vt_play; o->vt_volume = k_vt_volume; o->vt_config = k_vt_config;
++    atomic_store(&o->play_state, SL_STOPPED);
++    if (file) {
++        o->file = file; o->vt_seek = k_vt_seek; o->vt_prefetch = k_vt_prefetch;
++        pthread_mutex_lock(&files_mu); o->next_file = files; files = o; pthread_mutex_unlock(&files_mu);
++        tl_log_line("opensl: file audio ready (locator 0x%x, %.2f s)", locator, tl_file_audio_duration(file));
++        *out = o;
++        return SL_OK;
++    }
++    o->vt_bq = k_vt_bq;
+     o->channels = 2; o->rate = 48000;
+     if (src && src->format) {
+         const sl_pcm *f = src->format;
+         if (f->type == SL_DATAFORMAT_PCM) { o->channels = (int)f->channels; o->rate = (int)(f->rate_mhz / 1000); }
+     }
+-    atomic_store(&o->play_state, SL_STOPPED);
+     tl_log_line("opensl: audio player (%d channels, %d Hz)", o->channels, o->rate);
+     *out = o;
+     return SL_OK;
+diff --git a/src/translation-layer-next/husk-tl-unity-app.c b/src/translation-layer-next/husk-tl-unity-app.c
+index c8962b3..1b59c14 100644
+--- a/src/translation-layer-next/husk-tl-unity-app.c
++++ b/src/translation-layer-next/husk-tl-unity-app.c
+@@ -26,6 +26,7 @@
+ #include "husk-tl-godot.h"
+ #include "husk-tl-unity.h"
+ #include "husk-tl-audio.h"
++#include "husk-tl-file-audio.h"
+ #include "husk-tl-geode.h"
+ 
+ /* Geode for the next cocos2d-x launch: its release zip and its launcher's APK (husk-tl-geode.c). Empty: off. */
+@@ -432,10 +433,12 @@ void husk_native_unload(void)
+     st = atomic_load(&A.state);
+     if (st == HUSK_UNITY_IDLE) return;
+     husk_unity_set_paused(true);
++    tl_opensles_pause_files(true);
+     if (A.engine == ENGINE_JAVA) tl_javaapp_stop();
+     else if (A.engine == ENGINE_COCOS) tl_cocos_stop();
+     else if (A.engine == ENGINE_GODOT) tl_godot_stop();
+     else if (A.engine == ENGINE_UNITY) tl_unity_stop();
++    tl_opensles_reset_files();
+     if (tl_dvm_running()) tl_dvm_drop_app();
+     tl_ld_reset_session();
+     A.nextra = 0;
+@@ -700,7 +703,9 @@ void husk_unity_touch(int phase, int id, float x, float y)
+ }
+ void husk_unity_set_paused(bool paused)
+ {
+-    if (atomic_load(&A.state) != HUSK_UNITY_RUNNING) return;
++    int state = atomic_load(&A.state);
++    if (state == HUSK_UNITY_RUNNING || (paused && state == HUSK_UNITY_ENDED)) tl_opensles_pause_files(paused);
++    if (state != HUSK_UNITY_RUNNING) return;
+     if (A.engine == ENGINE_JAVA) { tl_javaapp_set_paused(paused); tl_audio_set_paused(paused); }
+     else if (A.engine == ENGINE_GAMEMAKER) { tl_gm_set_paused(paused); tl_audio_set_paused(paused); }
+     else if (A.engine == ENGINE_FLUTTER) { tl_flutter_set_paused(paused); tl_audio_set_paused(paused); }
